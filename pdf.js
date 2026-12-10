@@ -158,14 +158,34 @@ function addMaterialItemsTable(doc, page, items, y) {
 /* Create an empty PDF page container */
 function newPdfPage(logo = null) { return { commands: [], images: [], logo }; }
 
-/* Load and prepare the logo that is embedded in PDF pages */
-async function loadPdfLogo() {
-  try {
-    return await dataUrlToJpegImage(await blobToDataUrl(await fetch('assets/absolute-aluminum-logo.png').then(response => response.blob())), 520, 0.9);
-  } catch (err) {
-    console.warn('Logo could not be embedded in PDF', err);
-    return null;
+const PDF_LOGO_URL = 'assets/absolute-aluminum-logo.png';
+let pdfLogoPromise = null;
+
+/* Load and prepare the logo that is embedded in PDF pages. The logo is static, so it is
+   read from the service worker cache when available (no network wait on a weak signal)
+   and kept in memory for the rest of the session. A failed attempt is retried next time.
+   To ship a new logo, replace the file and bump CACHE_NAME in sw.js. */
+function loadPdfLogo() {
+  if (!pdfLogoPromise) {
+    pdfLogoPromise = (async () => {
+      const response = await fetchPdfLogo();
+      return dataUrlToJpegImage(await blobToDataUrl(await response.blob()), 520, 0.9);
+    })().catch(err => {
+      console.warn('Logo could not be embedded in PDF', err);
+      pdfLogoPromise = null;
+      return null;
+    });
   }
+  return pdfLogoPromise;
+}
+
+/* Prefer the cached logo; use the network only if it has not been cached yet. */
+async function fetchPdfLogo() {
+  const cached = globalThis.caches ? await caches.match(PDF_LOGO_URL).catch(() => null) : null;
+  if (cached) return cached;
+  const response = await fetch(PDF_LOGO_URL);
+  if (!response.ok) throw new Error(`Logo request failed (${response.status})`);
+  return response;
 }
 
 /* Add the full document header to the first PDF form page. */
