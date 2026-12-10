@@ -1,6 +1,6 @@
 'use strict';
 
-const CACHE_NAME = 'precon-app-v66';
+const CACHE_NAME = 'precon-app-v67';
 const APP_SHELL = [
   './',
   './index.html',

@@ -1,37 +1,64 @@
 'use strict';
 
 const DB_NAME = 'absolute-precon-offline-v2';
-const DB_VERSION = 1;
+// Version 2 adds a non-unique jobId index to the photos store. The upgrade only adds the
+// index; it never rewrites, moves, or deletes saved jobs or photos.
+const DB_VERSION = 2;
 let dbPromise;
 let dbConnection;
-/* Open IndexedDB and create the job and photo stores on first use. */
+/* Open IndexedDB, upgrading it to DB_VERSION when needed. If the upgrade cannot run,
+   open the database at whatever version it already has so saved drafts stay reachable. */
 async function initDb() {
   if (!dbPromise) {
-    dbPromise = new Promise((resolve, reject) => {
-      const req = indexedDB.open(DB_NAME, DB_VERSION);
-      req.onupgradeneeded = event => {
-        const db = event.target.result;
-        if (!db.objectStoreNames.contains('jobs')) db.createObjectStore('jobs', { keyPath: 'id' });
-        if (!db.objectStoreNames.contains('photos')) db.createObjectStore('photos', { keyPath: 'id' });
-      };
-      req.onsuccess = () => {
-        const connection = req.result;
-        dbConnection = connection;
-        connection.onclose = () => {
-          if (dbConnection !== connection) return;
-          dbConnection = null;
-          dbPromise = null;
-        };
-        connection.onversionchange = () => connection.close();
-        resolve(connection);
-      };
-      req.onerror = () => {
+    dbPromise = openDb(DB_VERSION)
+      .catch(err => {
+        console.warn('IndexedDB upgrade failed; opening existing database as-is', err);
+        return openDb();
+      })
+      .catch(err => {
         dbPromise = null;
-        reject(req.error);
-      };
-    });
+        throw err;
+      });
   }
   await dbPromise;
+}
+
+/* Open the database at a specific version, or at its current version when none is given. */
+function openDb(version) {
+  return new Promise((resolve, reject) => {
+    const req = version ? indexedDB.open(DB_NAME, version) : indexedDB.open(DB_NAME);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains('jobs')) db.createObjectStore('jobs', { keyPath: 'id' });
+      const photos = db.objectStoreNames.contains('photos')
+        ? req.transaction.objectStore('photos')
+        : db.createObjectStore('photos', { keyPath: 'id' });
+      if (!photos.indexNames.contains('jobId')) photos.createIndex('jobId', 'jobId', { unique: false });
+    };
+    req.onblocked = () => console.warn('IndexedDB upgrade is waiting for another open tab of this app to close.');
+    req.onsuccess = () => {
+      const connection = req.result;
+      dbConnection = connection;
+      connection.onclose = () => {
+        if (dbConnection !== connection) return;
+        dbConnection = null;
+        dbPromise = null;
+      };
+      connection.onversionchange = () => connection.close();
+      resolve(connection);
+    };
+    req.onerror = () => reject(req.error);
+  });
+}
+
+/* Read one job's photos through the jobId index, falling back to a full scan
+   if the index is unavailable (for example, if the upgrade could not run). */
+async function getPhotosForJob(jobId) {
+  return readStore(
+    'photos',
+    store => store.indexNames.contains('jobId') ? store.index('jobId').getAll(jobId) : store.getAll(),
+    result => (result || []).filter(photo => photo.jobId === jobId)
+  );
 }
 
 /* Small helper wrapper for IndexedDB transactions */

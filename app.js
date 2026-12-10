@@ -1078,7 +1078,7 @@ async function loadDraftList() {
     deleteBtn.addEventListener('click', async () => {
       if (!confirm(`Delete "${title}"? This cannot be undone.`)) return;
       try {
-        const photos = (await getAll('photos')).filter(photo => photo.jobId === job.id);
+        const photos = await getPhotosForJob(job.id);
         for (const photo of photos) await deleteStore('photos', photo.id);
         await deleteStore('jobs', job.id);
 

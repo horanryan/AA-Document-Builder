@@ -3,8 +3,8 @@
 const photoUrls = new Map();
 /* Load the current draft's photos in their persisted display order. */
 async function getCurrentPhotos() {
-  const all = await getAll('photos');
-  return all.filter(photo => photo.jobId === currentJob.id).sort((a, b) => (a.sortKey || 0) - (b.sortKey || 0));
+  const photos = await getPhotosForJob(currentJob.id);
+  return photos.sort((a, b) => (a.sortKey || 0) - (b.sortKey || 0));
 }
 
 /* Add selected image files to the current job, converting them to resized JPEGs */
