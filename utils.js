@@ -23,7 +23,7 @@ function downloadBlob(blob, filename) {
   setTimeout(() => URL.revokeObjectURL(url), 5000);
 }
 
-/* Convert a string to ASCII bytes for PDF building */
+/* Convert a string to single-byte (Latin-1 / WinAnsi) bytes for PDF building */
 function asciiBytes(str) {
   const bytes = new Uint8Array(str.length);
   for (let i = 0; i < str.length; i++) bytes[i] = str.charCodeAt(i) & 0xff;
@@ -49,13 +49,17 @@ function concatBytes(chunks) {
 
 /* Format numeric values for PDF content streams */
 function fmt(n) { return Number(n).toFixed(2).replace(/\.00$/, ''); }
-/* Normalize text before embedding it into the PDF */
+/* Normalize text before embedding it into the PDF. Latin-1 characters (accents, \u00f1, \u00b0, \u00bd)
+   are kept because the PDF fonts use WinAnsiEncoding; anything else becomes '?'. */
 function pdfCleanText(value) {
   return String(value ?? '')
+    .normalize('NFC')
     .replace(/[\u2018\u2019]/g, "'")
     .replace(/[\u201c\u201d]/g, '"')
     .replace(/[\u2013\u2014]/g, '-')
-    .replace(/[^\x09\x0A\x0D\x20-\x7E]/g, '?');
+    .replace(/\u2026/g, '...')
+    .replace(/\u00a0/g, ' ')
+    .replace(/[^\x09\x0A\x0D\x20-\x7E\xA1-\xFF]/g, '?');
 }
 
 /* Escape special characters inside PDF strings */

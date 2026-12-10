@@ -460,7 +460,9 @@ const HELVETICA_BOLD_WIDTHS = {
 function helveticaTextWidth(value, size, font = 'F1') {
   const widths = font === 'F1' ? HELVETICA_WIDTHS : HELVETICA_BOLD_WIDTHS;
   return Array.from(pdfCleanText(value)).reduce((width, char) => {
-    const glyphWidth = char >= '0' && char <= '9' ? 556 : (widths[char] || 556);
+    // Accented letters share their base letter's width (é -> e, Ñ -> N).
+    const base = widths[char] ? char : char.normalize('NFD')[0];
+    const glyphWidth = base >= '0' && base <= '9' ? 556 : (widths[base] || 556);
     return width + glyphWidth;
   }, 0) * size / 1000;
 }
@@ -562,9 +564,9 @@ function buildPdf(doc) {
   const objects = [];
   objects[1] = '<< /Type /Catalog /Pages 2 0 R >>';
   objects[2] = `<< /Type /Pages /Kids [${doc.pages.map(p => `${p.pageObj} 0 R`).join(' ')}] /Count ${doc.pages.length} >>`;
-  objects[3] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>';
-  objects[4] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>';
-  objects[5] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-BoldOblique >>';
+  objects[3] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>';
+  objects[4] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>';
+  objects[5] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-BoldOblique /Encoding /WinAnsiEncoding >>';
   images.forEach(img => { objects[img.obj] = imageObject(img); });
 
   doc.pages.forEach(page => {
