@@ -1,6 +1,6 @@
 'use strict';
 
-const CACHE_NAME = 'precon-app-v68';
+const CACHE_NAME = 'precon-app-v69';
 const APP_SHELL = [
   './',
   './index.html',
@@ -35,27 +35,53 @@ self.addEventListener('activate', event => {
   self.clients.claim();
 });
 
+// On a weak job-site signal a request can hang far longer than this. When a cached copy
+// exists, serve it after this wait instead of leaving the app stuck on a blank screen.
+const NETWORK_TIMEOUT_MS = 3000;
+
 self.addEventListener('fetch', event => {
   if (event.request.method !== 'GET') return;
-  event.respondWith(networkFirst(event.request));
+  const request = event.request;
+  // The async wrapper turns a synchronous Request/fetch error into a rejection.
+  const network = (async () => fetch(new Request(request, { cache: 'no-cache' })))();
+  // Keep updating the cache even if the cached copy was served after the timeout.
+  event.waitUntil(updateCache(request, network));
+  event.respondWith(networkFirst(request, network));
 });
 
-async function networkFirst(request) {
-  const cache = await caches.open(CACHE_NAME);
-  const cached = await caches.match(request);
-
+/* Store a fresh same-origin response so the next offline or slow load gets it. */
+async function updateCache(request, network) {
   try {
-    const freshRequest = new Request(request, { cache: 'no-cache' });
-    const response = await fetch(freshRequest);
-
+    const response = await network;
     if (response && response.ok && new URL(request.url).origin === self.location.origin) {
-      cache.put(request, response.clone());
+      const cache = await caches.open(CACHE_NAME);
+      await cache.put(request, response.clone());
     }
+  } catch (_) {
+    // Offline or failed: the cached copy stays as it is.
+  }
+}
 
-    return response;
-  } catch (err) {
-    if (cached) return cached;
-    if (request.mode === 'navigate') return caches.match('./index.html');
-    throw err;
+/* Prefer the network, but use the cached copy if the network fails or is too slow. */
+async function networkFirst(request, network) {
+  const cached = await caches.match(request);
+  if (!cached) {
+    try {
+      return await network;
+    } catch (err) {
+      if (request.mode === 'navigate') {
+        const shell = await caches.match('./index.html');
+        if (shell) return shell;
+      }
+      throw err;
+    }
+  }
+
+  let timer;
+  const timeout = new Promise(resolve => { timer = setTimeout(() => resolve(cached), NETWORK_TIMEOUT_MS); });
+  try {
+    return await Promise.race([network.catch(() => cached), timeout]);
+  } finally {
+    clearTimeout(timer);
   }
 }

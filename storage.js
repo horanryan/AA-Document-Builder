@@ -94,6 +94,19 @@ async function txStore(storeName, mode, callback) {
 /* Insert or replace one record in a named store. */
 async function putStore(storeName, value) { return txStore(storeName, 'readwrite', store => store.put(value)); }
 
+/* Change one existing record in a single transaction. Does nothing if the record is gone,
+   so a late write cannot bring back a deleted record or undo a change made meanwhile. */
+async function updateStore(storeName, id, mutate) {
+  return txStore(storeName, 'readwrite', store => {
+    const req = store.get(id);
+    req.onsuccess = () => {
+      if (!req.result) return;
+      mutate(req.result);
+      store.put(req.result);
+    };
+  });
+}
+
 /* Delete one record by primary key from a named store. */
 async function deleteStore(storeName, id) { return txStore(storeName, 'readwrite', store => store.delete(id)); }
 

@@ -67,24 +67,6 @@ function escapePdfString(value) {
   return String(value).replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)');
 }
 
-/* Wrap text to a maximum character width for PDF output */
-function wrapText(value, maxChars) {
-  const input = pdfCleanText(value || '').replace(/\s+/g, ' ').trim();
-  if (!input) return [''];
-  const words = input.split(' ');
-  const lines = [];
-  let lineText = '';
-  words.forEach(word => {
-    if ((lineText + ' ' + word).trim().length > maxChars && lineText) {
-      lines.push(lineText);
-      lineText = word;
-    } else {
-      lineText = (lineText + ' ' + word).trim();
-    }
-  });
-  if (lineText) lines.push(lineText);
-  return lines;
-}
 /* Format bytes as a human-readable string for UI display */
 function formatBytes(bytes) {
   if (!bytes) return '0 B';

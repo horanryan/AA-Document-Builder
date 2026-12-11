@@ -14,6 +14,10 @@ const REQUIRED_ELEMENT_IDS = [
   'finishSection', 'finishSectionTitle', 'bottomSaveBtn', 'bottomSignedPdfBtn', 'bottomOutputStatus',
   'checklistForm'
 ];
+// Elements the app works without. Newly added markup belongs here at first: on a weak
+// signal the service worker can pair a cached older index.html with newer scripts.
+const OPTIONAL_ELEMENT_IDS = ['commandBarStatus'];
+const STARTUP_RELOAD_KEY = 'absolute-aluminum-startup-reload';
 
 const SESSION_JOB_KEY = 'absolute-aluminum-current-job';
 const LOCAL_JOB_KEY = 'absolute-aluminum-current-job-backup';
@@ -27,6 +31,12 @@ let autoSaveTimer = null;
 let autoSaveInFlight = null;
 let autoSaveQueued = false;
 let draftRevision = 0;
+// When the form's content last changed: the loaded draft's updatedAt, or the time of the
+// latest edit. collectJobFromForm stamps updatedAt with the current time, so snapshots use
+// this instead; otherwise an idle tab's old form would look newer than a later save.
+let formContentAt = null;
+const DELETED_JOBS_KEY = 'absolute-aluminum-deleted-jobs';
+const DELETED_JOBS_LIMIT = 100;
 const els = {};
 
 /* Initialize app when DOM is ready */
@@ -40,12 +50,82 @@ window.addEventListener('DOMContentLoaded', async () => {
     hydrateForm(normalizeJob(readCurrentJobSnapshot() || currentJob));
     await loadDraftList();
     await renderPhotos();
+    // The pageshow event can fire before the snapshot is loaded, so run the PDF-preview
+    // recovery again now that currentJob is the restored draft.
+    await restoreCurrentJobSnapshotIfNeeded();
+    await flagUnsavedStartupDraft();
     registerServiceWorker();
+    try { sessionStorage.removeItem(STARTUP_RELOAD_KEY); } catch (_) {}
   } catch (err) {
     console.error('App initialization failed', err);
-    setStatus(`App could not start: ${err.message || 'unknown error'}`);
+    if (reloadOnceForVersionMismatch(err)) return;
+    setStatus(`App could not start: ${err.message || 'unknown error'}`, 'error');
   }
 });
+
+/* The startup form comes from the localStorage snapshot, which can hold edits that never
+   reached IndexedDB (a failed save, or the app closing mid-save). Mark those as unsaved
+   and save them instead of showing "Saved". */
+async function flagUnsavedStartupDraft() {
+  const snapshotUpdatedAt = formContentAt || '';
+  const savedJob = await getJob(currentJob.id);
+  // The draft was deleted (possibly in another tab) after this snapshot was taken. Start a
+  // blank document instead of recreating it.
+  if (!savedJob && wasDraftDeleted(currentJob.id)) {
+    const documentType = currentJob.documentType || DEFAULT_DOCUMENT_TYPE;
+    const blank = blankJob();
+    blank.documentType = documentType;
+    hydrateForm(blank);
+    await renderPhotos();
+    return;
+  }
+  // The saved copy was written after this snapshot (for example by another tab), so the
+  // snapshot is out of date: show the saved draft rather than writing stale values over it.
+  // While a PDF preview guard is active the restore step has already chosen the fuller copy.
+  if (savedJob && (savedJob.updatedAt || '') > snapshotUpdatedAt && !isPdfPreviewGuardActive(currentJob.id)) {
+    hydrateForm(savedJob);
+    await renderPhotos();
+    return;
+  }
+  const formJob = collectJobFromForm();
+  // An untouched new document matches a blank job of its type and is not worth saving.
+  const reference = savedJob || { documentType: formJob.documentType };
+  if (jobContentFingerprint(reference) === jobContentFingerprint(formJob)) return;
+  markDirty(true);
+  try {
+    await persistCurrentDraft({ statusMessage: 'Recovered and saved changes from your last session that had not been saved.' });
+  } catch (err) {
+    // Leave the badge on Unsaved so leaving this draft tries the save again.
+    console.error('Saving recovered draft failed', err);
+    setStatus(`Recovered unsaved changes from your last session, but could not save them: ${err.message || 'unknown error'}`, 'error');
+  }
+}
+
+/* Summarize the user-entered content of a draft so two copies can be compared. Job fields
+   missing from the record fall back to their defaults, as they do when the form loads. */
+function jobContentFingerprint(job) {
+  const copy = normalizeJob(JSON.parse(JSON.stringify(job)));
+  const doc = getDocumentDefinition(copy.documentType);
+  const clean = value => String(value ?? '').trim();
+  return JSON.stringify({
+    documentType: doc.id,
+    fields: doc.fields.map(field => clean(jobFieldValue(copy, field))),
+    groups: doc.groups.map(group => group.items.map(item => {
+      const row = copy[group.key]?.[item.id] || {};
+      return clean(item.options ? row.selection : row.value);
+    })),
+    materialItems: copy.materialItems.map(item => ['category', 'product', 'color', 'quantity', 'unit'].map(key => clean(item[key]))),
+    summaryNotes: clean(copy.summaryNotes)
+  });
+}
+
+/* A field's saved value, or its default only when the draft has never stored that field.
+   A field the user cleared stays blank. */
+function jobFieldValue(job, field) {
+  return Object.prototype.hasOwnProperty.call(job.fields || {}, field.id)
+    ? job.fields[field.id] || ''
+    : field.defaultValue || '';
+}
 
 /* Cache references to DOM elements for faster access */
 function cacheEls() {
@@ -54,6 +134,26 @@ function cacheEls() {
     if (!el) throw new Error(`Missing required element #${id}`);
     els[id] = el;
   });
+  OPTIONAL_ELEMENT_IDS.forEach(id => {
+    const el = document.getElementById(id);
+    if (el) els[id] = el;
+  });
+}
+
+/* A missing element usually means the page and scripts came from different app versions.
+   The service worker keeps updating its cache in the background, so one reload normally
+   gets a matching set. Reload at most once per tab session so an offline mismatch cannot
+   loop. Returns true when a reload has started. */
+function reloadOnceForVersionMismatch(err) {
+  if (!/^Missing required element/.test(err?.message || '')) return false;
+  try {
+    if (sessionStorage.getItem(STARTUP_RELOAD_KEY)) return false;
+    sessionStorage.setItem(STARTUP_RELOAD_KEY, String(Date.now()));
+  } catch (_) {
+    return false;
+  }
+  setTimeout(() => location.reload(), 1500);
+  return true;
 }
 
 /* Create a new blank job object with standard metadata */
@@ -506,15 +606,15 @@ function bindEvents() {
     els.installBtn.classList.add('hidden');
   });
 
-  els.newJobBtn.addEventListener('click', async () => {
-    if (isDirty() && !confirm('Start a new document? Unsaved changes will be lost.')) return;
+  bindAsyncClick(els.newJobBtn, async () => {
+    if (!(await saveBeforeLeavingDraft())) return;
     const documentType = activeDocument().id;
     currentJob = blankJob();
     currentJob.documentType = documentType;
     hydrateForm(currentJob);
     await renderPhotos();
     markDirty(false);
-  });
+  }, 'New document failed');
 
   bindAsyncClick(els.createMaterialListBtn, createMaterialListFromQualityControl, 'Material List creation failed');
 
@@ -539,7 +639,7 @@ function bindEvents() {
       if (!switched) els.documentTypeTabs.querySelector('[aria-selected="true"]')?.focus();
     } catch (err) {
       console.error('Document type switch failed', err);
-      setStatus(`Could not switch document type: ${err.message || 'unknown error'}`);
+      setStatus(`Could not switch document type: ${err.message || 'unknown error'}`, 'error');
     }
   });
 
@@ -610,7 +710,7 @@ function bindEvents() {
       await addPhotoFiles(files);
     } catch (err) {
       console.error('Photo selection failed', err);
-      setStatus(`Photo import failed: ${err.message || 'unknown error'}`);
+      setStatus(`Photo import failed: ${err.message || 'unknown error'}`, 'error');
     } finally {
       event.target.value = '';
     }
@@ -623,10 +723,11 @@ function bindEvents() {
       const photos = await getCurrentPhotos();
       for (const photo of photos) await deleteStore('photos', photo.id);
       await renderPhotos();
-      markDirty(true);
+      // Photos are already deleted; this saves the draft so a downloaded PDF stops counting as current.
+      if (photos.length) markDraftChanged();
     } catch (err) {
       console.error('Photo clearing failed', err);
-      setStatus(`Could not clear photos: ${err.message || 'unknown error'}`);
+      setStatus(`Could not clear photos: ${err.message || 'unknown error'}`, 'error');
     }
   });
 
@@ -635,15 +736,37 @@ function bindEvents() {
   els.bottomSignedPdfBtn.addEventListener('click', generatePacket);
 }
 
-/* Save the QC draft and create a separate Material List draft with shared job details. */
-async function createMaterialListFromQualityControl() {
-  if (activeDocument().id !== 'qualityControl') return;
+/* Stop the autosave timer and wait for any save already running, so the next step sees
+   settled state and no late save writes to the wrong draft. */
+async function quiesceAutoSave() {
   clearTimeout(autoSaveTimer);
   autoSaveTimer = null;
+  autoSaveQueued = false;
   if (autoSaveInFlight) await autoSaveInFlight;
   clearTimeout(autoSaveTimer);
   autoSaveTimer = null;
   autoSaveQueued = false;
+}
+
+/* Save edits that autosave has not written yet before the form moves to a different draft.
+   Resolves false if the save failed and the user chose to stay. */
+async function saveBeforeLeavingDraft() {
+  await quiesceAutoSave();
+  if (!isDirty()) return true;
+  try {
+    await persistCurrentDraft({ rehydrate: false });
+    return true;
+  } catch (err) {
+    console.error('Save before leaving draft failed', err);
+    setStatus(`Could not save your latest changes: ${err.message || 'unknown error'}`, 'error');
+    return confirm('Your latest changes could not be saved. Leave this draft anyway and lose them?');
+  }
+}
+
+/* Save the QC draft and create a separate Material List draft with shared job details. */
+async function createMaterialListFromQualityControl() {
+  if (activeDocument().id !== 'qualityControl') return;
+  await quiesceAutoSave();
   const qualityControlJob = collectJobFromForm();
   await putStore('jobs', qualityControlJob);
 
@@ -666,7 +789,7 @@ async function createMaterialListFromQualityControl() {
 async function switchDocumentType(nextType) {
   nextType = getDocumentDefinition(nextType).id;
   if (nextType === currentJob.documentType) return true;
-  if (isDirty() && !confirm('Switch document type? Unsaved changes in this draft will be lost.')) return false;
+  if (!(await saveBeforeLeavingDraft())) return false;
 
   const previous = collectJobFromForm(currentJob.documentType);
   const nextJob = blankJob();
@@ -681,14 +804,19 @@ async function switchDocumentType(nextType) {
   return true;
 }
 
-/* Run an async click action with consistent error reporting. */
+/* Run an async click action with consistent error reporting. The button is disabled while
+   the action runs so a double-tap cannot start it twice. */
 function bindAsyncClick(el, action, label) {
   el.addEventListener('click', async () => {
+    if (el.disabled) return;
+    el.disabled = true;
     try {
       await action();
     } catch (err) {
       console.error(label, err);
-      setStatus(`${label}: ${err.message || 'unknown error'}`);
+      setStatus(`${label}: ${err.message || 'unknown error'}`, 'error');
+    } finally {
+      el.disabled = false;
     }
   });
 }
@@ -699,7 +827,10 @@ function isDirty() { return els.dirtyPill && !els.dirtyPill.classList.contains('
 /* Record a form edit and schedule a quiet save. */
 function markDraftChanged() {
   clearPdfPreviewGuard();
+  // A PDF downloaded before this edit no longer matches the draft.
+  if (currentJob) delete currentJob.downloadedAt;
   draftRevision++;
+  formContentAt = new Date().toISOString();
   markDirty(true);
   queueAutoSave();
 }
@@ -708,10 +839,16 @@ function markDirty(dirty) {
   els.dirtyPill.textContent = dirty ? 'Unsaved' : 'Saved';
   els.dirtyPill.classList.toggle('saved', !dirty);
 }
-/* Mirror output status text to the sidebar and bottom action area. */
-function setStatus(message) {
+/* Show status text in the bottom action area. Errors also appear in the sticky command bar,
+   which stays on screen, until the next status message replaces them. */
+function setStatus(message, tone = 'info') {
   const text = message || '';
-  if (els.bottomOutputStatus) els.bottomOutputStatus.textContent = text;
+  const isError = tone === 'error';
+  if (els.bottomOutputStatus) {
+    els.bottomOutputStatus.textContent = text;
+    els.bottomOutputStatus.classList.toggle('error', isError);
+  }
+  if (els.commandBarStatus) els.commandBarStatus.textContent = isError ? text : '';
 }
 
 /* Build the job object from current form values */
@@ -753,7 +890,7 @@ function collectItemGroup(kind, list) {
 /* Store a same-tab form snapshot so iOS PDF preview back navigation can restore it. */
 function writeCurrentJobSnapshot(job = null) {
   try {
-    const snapshot = job || collectJobFromForm();
+    const snapshot = job || { ...collectJobFromForm(), updatedAt: formContentAt || new Date().toISOString() };
     const existing = readCurrentJobSnapshot();
     if (shouldKeepExistingPreviewDraft(existing, snapshot)) return;
     const raw = JSON.stringify(snapshot);
@@ -769,7 +906,11 @@ function readCurrentJobSnapshot() {
   try {
     const sessionJob = parseStoredJob(sessionStorage.getItem(SESSION_JOB_KEY));
     const localJob = parseStoredJob(localStorage.getItem(LOCAL_JOB_KEY));
-    return richestJob(sessionJob, localJob);
+    // Right after a PDF preview the form may have come back sparse, so the fuller copy is
+    // the right one. Otherwise the most recently edited copy wins: another tab can leave an
+    // older copy in this tab's sessionStorage, and it may well have more fields filled.
+    const sameGuardedDraft = sessionJob?.id && sessionJob.id === localJob?.id && isPdfPreviewGuardActive(sessionJob.id);
+    return sameGuardedDraft ? richestJob(sessionJob, localJob) : newestJob(sessionJob, localJob);
   } catch (err) {
     console.warn('Could not restore current job snapshot', err);
     return null;
@@ -792,15 +933,22 @@ async function restoreCurrentJobSnapshotIfNeeded() {
   try {
     const guard = getPdfPreviewGuard();
     if (!guard || !isPdfPreviewGuardActive(guard.jobId)) return;
+    // Only repair the draft the PDF came from. If the user has moved to another draft,
+    // never replace it with the downloaded one.
+    if (!guard.jobId || guard.jobId !== currentJob.id) return;
 
     const storedSnapshot = readCurrentJobSnapshot();
-    const savedJob = guard.jobId ? await getJob(guard.jobId) : null;
-    const snapshot = richestJob(storedSnapshot, savedJob);
-    if (!snapshot) return;
+    const savedJob = await getJob(guard.jobId);
+    const snapshot = richestJob(
+      storedSnapshot?.id === guard.jobId ? storedSnapshot : null,
+      savedJob
+    );
+    if (!snapshot || currentJob.id !== snapshot.id) return;
 
     const liveJob = collectJobFromForm(snapshot.documentType);
     if (jobContentScore(snapshot) > jobContentScore(liveJob)) {
       hydrateForm(snapshot);
+      await renderPhotos();
       setStatus('Restored draft after PDF preview.');
     }
   } catch (err) {
@@ -868,6 +1016,42 @@ function richestJob(...jobs) {
     .sort((a, b) => jobContentScore(b) - jobContentScore(a))[0] || null;
 }
 
+/* Remember a deleted draft's id so an old snapshot of it, in this tab or another one,
+   cannot bring it back at startup. Ids are never reused, so the list only needs the most
+   recent deletions. */
+function recordDeletedDraft(id) {
+  try {
+    const ids = readDeletedDraftIds().filter(existing => existing !== id);
+    ids.push(id);
+    localStorage.setItem(DELETED_JOBS_KEY, JSON.stringify(ids.slice(-DELETED_JOBS_LIMIT)));
+  } catch (err) {
+    console.warn('Could not record deleted draft', err);
+  }
+}
+
+/* Return whether a draft id was deleted on this device. */
+function wasDraftDeleted(id) {
+  return Boolean(id) && readDeletedDraftIds().includes(id);
+}
+
+/* Read the recently deleted draft ids, ignoring missing or corrupt storage. */
+function readDeletedDraftIds() {
+  try {
+    const ids = JSON.parse(localStorage.getItem(DELETED_JOBS_KEY) || '[]');
+    return Array.isArray(ids) ? ids : [];
+  } catch (_) {
+    return [];
+  }
+}
+
+/* Choose the most recently edited draft copy. On a tie the first copy given wins. */
+function newestJob(...jobs) {
+  return jobs
+    .filter(Boolean)
+    .map(normalizeJob)
+    .reduce((best, job) => (!best || (job.updatedAt || '') > (best.updatedAt || '') ? job : best), null);
+}
+
 /* Count filled draft values so a richer backup can recover a sparsely restored form. */
 function jobContentScore(job) {
   if (!job) return 0;
@@ -913,7 +1097,7 @@ async function autoSaveCurrentDraft() {
     statusMessage: `Autosaved draft at ${new Date().toLocaleTimeString()}.`
   }).catch(err => {
     console.error('Autosave failed', err);
-    setStatus(`Autosave failed: ${err.message || 'unknown error'}`);
+    setStatus(`Autosave failed: ${err.message || 'unknown error'}`, 'error');
   }).finally(() => {
     autoSaveInFlight = null;
     if (autoSaveQueued) {
@@ -928,12 +1112,16 @@ async function autoSaveCurrentDraft() {
 /* Render a saved job record back into the form */
 function hydrateForm(job) {
   currentJob = normalizeJob(job);
+  formContentAt = currentJob.updatedAt || null;
+  // A PDF preview guard belongs to one draft; moving to a different draft ends it.
+  const guard = getPdfPreviewGuard();
+  if (guard && guard.jobId !== currentJob.id) clearPdfPreviewGuard();
   renderFormShell();
   const doc = activeDocument();
   updateDocumentTypeTabs(doc.id);
   doc.fields.forEach(field => {
     const el = document.getElementById(`field_${field.id}`);
-    if (el) el.value = currentJob.fields?.[field.id] || field.defaultValue || '';
+    if (el) el.value = jobFieldValue(currentJob, field);
   });
   if (doc.id === 'materialList') {
     updateMaterialProductOptions();
@@ -1009,24 +1197,44 @@ async function saveCurrentDraft() {
 /* Write the current draft and optionally refresh the rendered form. */
 async function persistCurrentDraft({ rehydrate = false, statusMessage = '' } = {}) {
   const revisionAtSave = draftRevision;
-  const nextJob = collectJobFromForm();
+  // collectJobFromForm returns the live currentJob object; save a copy so later edits
+  // to currentJob cannot change what this save writes.
+  const nextJob = JSON.parse(JSON.stringify(collectJobFromForm()));
+  // The form can move to another draft while this save waits on IndexedDB. Still write
+  // this draft's edits, but leave currentJob and the screen alone once it is no longer current.
+  const stillCurrent = () => currentJob?.id === nextJob.id;
   const existingJob = nextJob.id ? await getJob(nextJob.id) : null;
   if (shouldKeepExistingPreviewDraft(existingJob, nextJob)) {
+    if (!stillCurrent()) return;
     currentJob = normalizeJob(existingJob);
     writeCurrentJobSnapshot(currentJob);
     if (rehydrate) hydrateForm(currentJob);
     if (statusMessage) setStatus('Kept restored draft after PDF preview.');
     return;
   }
-  currentJob = nextJob;
-  await putStore('jobs', currentJob);
-  writeCurrentJobSnapshot(currentJob);
+  await putStore('jobs', nextJob);
+  if (!stillCurrent()) {
+    await loadDraftList();
+    return;
+  }
+  // Keep fields set on currentJob during the save (such as downloadedAt from a PDF build).
+  currentJob = { ...nextJob, downloadedAt: currentJob.downloadedAt };
+  if (!currentJob.downloadedAt) delete currentJob.downloadedAt;
   await loadDraftList();
-  if (rehydrate) {
+  if (!stillCurrent()) return;
+  // Reloading the form from nextJob would erase anything typed while this save waited
+  // on IndexedDB. Do it only if the form has not changed since nextJob was collected;
+  // otherwise those edits stay on screen, still Unsaved, for the queued autosave.
+  const editedDuringSave = draftRevision !== revisionAtSave;
+  if (rehydrate && !editedDuringSave) {
     hydrateForm(currentJob);
   } else {
+    if (!editedDuringSave) writeCurrentJobSnapshot(currentJob);
     els.currentJobTitle.textContent = draftTitle(currentJob, 'New Document');
-    if (draftRevision === revisionAtSave) markDirty(false);
+    if (!editedDuringSave) {
+      formContentAt = currentJob.updatedAt;
+      markDirty(false);
+    }
   }
   if (statusMessage) setStatus(statusMessage);
 }
@@ -1051,22 +1259,23 @@ async function loadDraftList() {
     btn.className = 'draft-button';
     const doc = getDocumentDefinition(job.documentType);
     const title = draftTitle(job, 'Untitled Document');
-    const downloadedLabel = job.downloadedAt ? `Downloaded ${new Date(job.downloadedAt).toLocaleString()}` : '';
+    const shortTime = iso => new Date(iso).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' });
+    const downloadedLabel = job.downloadedAt ? `Downloaded ${shortTime(job.downloadedAt)}` : '';
     const downloadedIcon = job.downloadedAt
       ? `<span class="draft-downloaded-icon" title="${escapeHtml(downloadedLabel)}" aria-label="${escapeHtml(downloadedLabel)}">&#10003;</span>`
       : '';
-    btn.innerHTML = `<small class="draft-document-type">${escapeHtml(doc.label)}</small><span class="draft-title-line"><strong>${escapeHtml(title)}</strong>${downloadedIcon}</span><small>${escapeHtml(formatAddress(job.fields))}</small><small>Updated ${new Date(job.updatedAt).toLocaleString()}</small>`;
+    btn.innerHTML = `<small class="draft-document-type">${escapeHtml(doc.label)}</small><span class="draft-title-line"><strong>${escapeHtml(title)}</strong>${downloadedIcon}</span><small class="draft-address">${escapeHtml(formatAddress(job.fields))}</small><small>Updated ${shortTime(job.updatedAt)}</small>`;
 
     btn.addEventListener('click', async () => {
-      if (isDirty() && !confirm('Load this draft? Unsaved changes will be lost.')) return;
       try {
+        if (!(await saveBeforeLeavingDraft())) return;
         const full = await getJob(job.id);
         if (!full) throw new Error('Saved draft could not be found.');
         hydrateForm(full);
         await renderPhotos();
       } catch (err) {
         console.error('Draft load failed', err);
-        setStatus(`Could not load draft: ${err.message || 'unknown error'}`);
+        setStatus(`Could not load draft: ${err.message || 'unknown error'}`, 'error');
       }
     });
 
@@ -1078,9 +1287,12 @@ async function loadDraftList() {
     deleteBtn.addEventListener('click', async () => {
       if (!confirm(`Delete "${title}"? This cannot be undone.`)) return;
       try {
+        // A pending or running autosave of this draft would write it back after the delete.
+        if (currentJob.id === job.id) await quiesceAutoSave();
         const photos = await getPhotosForJob(job.id);
         for (const photo of photos) await deleteStore('photos', photo.id);
         await deleteStore('jobs', job.id);
+        recordDeletedDraft(job.id);
 
         if (currentJob.id === job.id) {
           const documentType = currentJob.documentType || DEFAULT_DOCUMENT_TYPE;
@@ -1094,7 +1306,7 @@ async function loadDraftList() {
         setStatus(`Deleted draft: ${title}.`);
       } catch (err) {
         console.error('Draft deletion failed', err);
-        setStatus(`Could not delete draft: ${err.message || 'unknown error'}`);
+        setStatus(`Could not delete draft: ${err.message || 'unknown error'}`, 'error');
       }
     });
 

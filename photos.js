@@ -10,10 +10,13 @@ async function getCurrentPhotos() {
 /* Add selected image files to the current job, converting them to resized JPEGs */
 async function addPhotoFiles(files) {
   if (!files.length) return;
+  // Saving and processing both take a while; keep every photo on the draft that was open
+  // when the photos were picked, even if the user opens another draft before it finishes.
+  const jobId = currentJob.id;
   await saveCurrentDraft();
   setStatus(`Processing ${files.length} photo(s)...`);
 
-  const existing = await getCurrentPhotos();
+  const existing = await getPhotosForJob(jobId);
   let sortKey = existing.length ? Math.max(...existing.map(p => p.sortKey || 0)) + 1 : 1;
   let added = 0;
   let failed = 0;
@@ -29,7 +32,7 @@ async function addPhotoFiles(files) {
       const dataUrl = await blobToDataUrl(blob);
       await putStore('photos', {
         id: createId('photo'),
-        jobId: currentJob.id,
+        jobId,
         sortKey: sortKey++,
         name: file.name || 'photo.jpg',
         caption: '',
@@ -82,11 +85,14 @@ async function renderPhotos() {
     caption.value = photo.caption || '';
     caption.addEventListener('input', debounce(async () => {
       try {
-        photo.caption = caption.value.trim();
-        await putStore('photos', photo);
+        const value = caption.value.trim();
+        photo.caption = value;
+        // Write only the caption, and only if the photo still exists: this runs after a
+        // delay, and a full-record write could restore a removed photo or undo a reorder.
+        await updateStore('photos', photo.id, record => { record.caption = value; });
       } catch (err) {
         console.error('Photo caption save failed', err);
-        setStatus(`Could not save photo caption: ${err.message || 'unknown error'}`);
+        setStatus(`Could not save photo caption: ${err.message || 'unknown error'}`, 'error');
       }
     }, 250));
 
@@ -95,9 +101,10 @@ async function renderPhotos() {
       try {
         await deleteStore('photos', photo.id);
         await renderPhotos();
+        markDraftChanged();
       } catch (err) {
         console.error('Photo removal failed', err);
-        setStatus(`Could not remove photo: ${err.message || 'unknown error'}`);
+        setStatus(`Could not remove photo: ${err.message || 'unknown error'}`, 'error');
       }
     });
 
@@ -111,12 +118,18 @@ async function renderPhotos() {
 
 /* Swap sort order of two photos and persist the change */
 async function swapPhotoSort(a, b) {
-  const tmp = a.sortKey;
-  a.sortKey = b.sortKey;
-  b.sortKey = tmp;
-  await putStore('photos', a);
-  await putStore('photos', b);
-  await renderPhotos();
+  try {
+    const tmp = a.sortKey;
+    a.sortKey = b.sortKey;
+    b.sortKey = tmp;
+    await putStore('photos', a);
+    await putStore('photos', b);
+    await renderPhotos();
+    markDraftChanged();
+  } catch (err) {
+    console.error('Photo reorder failed', err);
+    setStatus(`Could not move photo: ${err.message || 'unknown error'}`, 'error');
+  }
 }
 
 /* Accept browser-declared images and common image filename extensions. */
@@ -158,13 +171,6 @@ async function resizeToJpegBlob(fileOrBlob, maxDim = 1800, quality = 0.78) {
 /* Create a JPEG image object from a blob for PDF rendering */
 async function blobToJpegImage(blob, maxDim, quality) {
   return dataUrlToJpegImage(await blobToDataUrl(await resizeToJpegBlob(blob, maxDim, quality)), maxDim, quality);
-}
-
-/* Convert stored photo data into a usable data URL string */
-async function photoToDataUrl(photo) {
-  if (photo.dataUrl) return photo.dataUrl;
-  if (photo.blob) return blobToDataUrl(photo.blob);
-  throw new Error('Photo data is missing');
 }
 
 /* Convert a stored photo record into a JPEG image object for PDF output */

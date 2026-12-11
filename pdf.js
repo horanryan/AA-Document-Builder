@@ -24,30 +24,53 @@ const ITEM_LABEL_W = 185;
 const ITEM_RESPONSE_X = ITEM_LABEL_X + ITEM_LABEL_W + 18;
 const ITEM_RESPONSE_W = ITEM_TABLE_X + ITEM_TABLE_W - ITEM_RESPONSE_X - 10;
 
-/* Persist the current form, generate its PDF bytes, and download the packet. */
+const PDF_CONTENT_BOTTOM = 752;
+const PDF_CONTINUATION_TOP = 44;
+let packetBuildInFlight = false;
+
+/* Persist the current form, generate its PDF bytes, and download the packet. Both PDF
+   buttons are disabled while it runs so a double-tap cannot build and download twice. */
 async function generatePacket() {
+  if (packetBuildInFlight) return;
+  packetBuildInFlight = true;
+  const buttons = [els.headerSignedPdfBtn, els.bottomSignedPdfBtn];
+  buttons.forEach(button => { button.disabled = true; });
   try {
     setStatus('Building PDF packet...');
-    currentJob = collectJobFromForm();
-    await putStore('jobs', currentJob);
-    writeCurrentJobSnapshot(currentJob);
+    // Let a running autosave finish so it cannot overwrite this save afterwards.
+    await quiesceAutoSave();
+    const revisionAtBuild = draftRevision;
+    // Build from a copy so edits made while the PDF builds cannot change it halfway through.
+    const job = JSON.parse(JSON.stringify(collectJobFromForm()));
+    await putStore('jobs', job);
+    writeCurrentJobSnapshot(job);
+    if (draftRevision === revisionAtBuild) markDirty(false);
     await loadDraftList();
 
-    const photos = currentJob.documentType === 'materialList' ? [] : await getCurrentPhotos();
-    const bytes = await buildDocumentPacketPdf(currentJob, photos);
-    const filename = packetFilename(currentJob);
+    const photos = job.documentType === 'materialList' ? [] : await getPhotosForJob(job.id)
+      .then(list => list.sort((a, b) => (a.sortKey || 0) - (b.sortKey || 0)));
+    const bytes = await buildDocumentPacketPdf(job, photos);
+    const filename = packetFilename(job);
     const blob = new Blob([bytes], { type: 'application/pdf' });
-    currentJob.downloadedAt = new Date().toISOString();
-    await putStore('jobs', currentJob);
-    writeCurrentJobSnapshot(currentJob);
-    await loadDraftList();
-    setPdfPreviewGuard(currentJob);
+    // Record the download only if the draft did not change while the PDF was building;
+    // otherwise the checkmark would claim this PDF matches newer edits.
+    if (draftRevision === revisionAtBuild && currentJob.id === job.id) {
+      job.downloadedAt = new Date().toISOString();
+      currentJob.downloadedAt = job.downloadedAt;
+      await putStore('jobs', job);
+      writeCurrentJobSnapshot(currentJob);
+      await loadDraftList();
+      setPdfPreviewGuard(job);
+    }
     downloadBlob(blob, filename);
     setStatus(`Generated ${filename} (${formatBytes(blob.size)}).`);
   } catch (err) {
     console.error(err);
     alert(`Could not generate PDF: ${err.message}`);
-    setStatus('PDF generation failed.');
+    setStatus(`PDF generation failed: ${err.message || 'unknown error'}`, 'error');
+  } finally {
+    packetBuildInFlight = false;
+    buttons.forEach(button => { button.disabled = false; });
   }
 }
 
@@ -101,7 +124,7 @@ async function addDocumentPages(doc, job) {
   if (definition.id !== 'materialList' && hasPdfValue(job.summaryNotes)) {
     ({ page, y } = ensurePageSpace(doc, page, y + 4, 78));
     y = sectionBar(page, 'SUMMARY NOTES', y);
-    y = addSummaryBlock(page, job, y);
+    ({ page, y } = addSummaryBlock(doc, page, job, y));
   }
 
   if (definition.id !== 'materialList') {
@@ -231,10 +254,10 @@ function sectionBar(page, title, y) {
 
 /* Ensure enough space remains on the current PDF page or create a new page */
 function ensurePageSpace(doc, page, y, needed) {
-  if (y + needed <= 752) return { page, y, newPage: false };
+  if (y + needed <= PDF_CONTENT_BOTTOM) return { page, y, newPage: false };
   doc.pages.push(page);
   const nextPage = newPdfPage(doc.logo);
-  return { page: nextPage, y: 44, newPage: true };
+  return { page: nextPage, y: PDF_CONTINUATION_TOP, newPage: true };
 }
 
 /* Match the references' unobtrusive page count in the upper-right corner. */
@@ -289,23 +312,35 @@ function itemHasPdfValue(item, row) {
 }
 
 /* Find any long-form acknowledgment text tied to the selected option. */
-function selectedWording(item, row) {
+function selectedWording(item, row, definition) {
   const selection = row.selection || '';
-  return (getDocumentDefinition(currentJob?.documentType).displayedWording?.[item.id] || []).filter(([sel]) => sel === selection);
+  return (definition.displayedWording?.[item.id] || []).filter(([sel]) => sel === selection);
 }
 
-/* Render compact label/value rows inside one outlined section. */
+const JOB_INFO_LABEL_W = 150;
+const JOB_INFO_LINE_H = 11;
+
+/* Render compact label/value rows inside one outlined section. Long values wrap onto
+   extra lines in the value column instead of running into the label. */
 function addJobInfo(page, job, y, fields = filledJobFields(job)) {
-  const rowH = 18;
-  rectFill(page, MARGIN, y, PAGE_W - MARGIN * 2, fields.length * rowH, PDF_COLORS.white);
-  rectStroke(page, MARGIN, y, PAGE_W - MARGIN * 2, fields.length * rowH, PDF_COLORS.lightGray);
-  fields.forEach((field, idx) => {
-    const rowY = y + idx * rowH;
-    if (idx % 2 === 1) rectFill(page, MARGIN, rowY, PAGE_W - MARGIN * 2, rowH, PDF_COLORS.plumSoft);
-    text(page, field.label, MARGIN + 8, rowY + 12, 7.5, 'F2', PDF_COLORS.plum);
-    textRight(page, field.value ?? job.fields?.[field.id] ?? '', PAGE_W - MARGIN - 8, rowY + 12, 9, 'F1', PDF_COLORS.text);
+  const width = PAGE_W - MARGIN * 2;
+  const valueW = width - 16 - JOB_INFO_LABEL_W;
+  const rows = fields.map(field => {
+    const value = field.value ?? job.fields?.[field.id] ?? '';
+    const lineCount = wrappedLineCount(value, valueW, 9, 'F1');
+    return { field, value, h: Math.max(18, lineCount * JOB_INFO_LINE_H + 7) };
   });
-  return y + fields.length * rowH + 4;
+  const totalH = rows.reduce((sum, row) => sum + row.h, 0);
+  rectFill(page, MARGIN, y, width, totalH, PDF_COLORS.white);
+  let rowY = y;
+  rows.forEach((row, idx) => {
+    if (idx % 2 === 1) rectFill(page, MARGIN, rowY, width, row.h, PDF_COLORS.plumSoft);
+    text(page, row.field.label, MARGIN + 8, rowY + 12, 7.5, 'F2', PDF_COLORS.plum);
+    wrappedTextRight(page, row.value, PAGE_W - MARGIN - 8, rowY + 12, valueW, 9, JOB_INFO_LINE_H, 'F1', Infinity, PDF_COLORS.text);
+    rowY += row.h;
+  });
+  rectStroke(page, MARGIN, y, width, totalH, PDF_COLORS.lightGray);
+  return y + totalH + 4;
 }
 
 /* Return the raw display value for an option or text item. */
@@ -319,60 +354,116 @@ function wrappedLineCount(value, width, size, font = 'F1') {
 }
 
 /* Size rows for side-by-side question and response text. */
-function itemRowHeight(item, row) {
-  const response = itemPdfMessage(item, row);
+function itemRowHeight(item, row, definition) {
+  const response = itemPdfMessage(item, row, definition);
   const labelLines = wrappedLineCount(item.label, ITEM_LABEL_W, 7.5, 'F2');
   const responseLines = wrappedLineCount(response, ITEM_RESPONSE_W, 8.5, 'F2');
   return Math.max(34, 18 + Math.max(labelLines * 9, responseLines * 9));
 }
 
-/* Add a table of checklist items to the PDF */
+const ITEM_LINE_H = 9;
+const ITEM_PADDING_H = 18;
+
+/* Add a table of checklist items to the PDF. An answer too long for one page continues in
+   another row on the next page, so no text runs off the bottom of the page. */
 function addItemTable(doc, page, job, items, values, y, continuationTitle) {
+  const definition = getDocumentDefinition(job.documentType);
+  const sectionTitle = continuationTitle.replace(' continued', '').toUpperCase();
+  const startNewPage = () => {
+    doc.pages.push(page);
+    page = newPdfPage(doc.logo);
+    y = sectionBar(page, sectionTitle, PDF_CONTINUATION_TOP);
+  };
   for (const item of items) {
     const row = values?.[item.id] || {};
-    const h = itemRowHeight(item, row);
+    const h = itemRowHeight(item, row, definition);
     const ensured = ensurePageSpace(doc, page, y, h + 2);
     page = ensured.page;
     y = ensured.y;
-    if (ensured.newPage) {
-      y = sectionBar(page, continuationTitle.replace(' continued', '').toUpperCase(), y);
+    if (ensured.newPage) y = sectionBar(page, sectionTitle, y);
+    if (y + h + 2 <= PDF_CONTENT_BOTTOM) {
+      addItemRow(page, item, row, y, h, definition);
+      y += h;
+      continue;
     }
-    addItemRow(page, item, row, y, h);
-    y += h;
+
+    const responseLines = wrapPdfText(itemPdfMessage(item, row, definition), ITEM_RESPONSE_W, 8.5, 'F2');
+    let label = item.label;
+    while (responseLines.length) {
+      const labelLines = wrapPdfText(label, ITEM_LABEL_W, 7.5, 'F2');
+      const capacity = Math.floor((PDF_CONTENT_BOTTOM - 2 - y - ITEM_PADDING_H) / ITEM_LINE_H);
+      if (capacity < Math.max(3, labelLines.length)) {
+        startNewPage();
+        continue;
+      }
+      const chunk = responseLines.splice(0, capacity);
+      const chunkH = ITEM_PADDING_H + Math.max(labelLines.length, chunk.length) * ITEM_LINE_H;
+      drawItemBox(page, y, chunkH, labelLines, chunk);
+      y += chunkH;
+      label = `${item.label} (continued)`;
+      if (responseLines.length) startNewPage();
+    }
   }
   return { page, y: y + 4 };
 }
 
 /* Draw each checklist item as a compact question column with a wider response column. */
-function addItemRow(page, item, row, y, h) {
-  const response = itemPdfMessage(item, row);
+function addItemRow(page, item, row, y, h, definition) {
+  const response = itemPdfMessage(item, row, definition);
+  drawItemBox(
+    page, y, h,
+    wrapPdfText(item.label, ITEM_LABEL_W, 7.5, 'F2'),
+    wrapPdfText(response, ITEM_RESPONSE_W, 8.5, 'F2')
+  );
+}
+
+/* Draw one item row from already-wrapped label and response lines. A one-line response
+   is right-aligned; longer responses read left to right. */
+function drawItemBox(page, y, h, labelLines, responseLines) {
   rectFill(page, ITEM_TABLE_X, y, ITEM_TABLE_W, h, PDF_COLORS.white);
   rectFill(page, ITEM_TABLE_X, y, 4, h, PDF_COLORS.lime);
   rectStroke(page, ITEM_TABLE_X, y, ITEM_TABLE_W, h, PDF_COLORS.lightGray);
-  wrappedText(page, item.label, ITEM_LABEL_X, y + 13, ITEM_LABEL_W, 7.5, 9, 'F2', Infinity, PDF_COLORS.plum);
-  if (wrappedLineCount(response, ITEM_RESPONSE_W, 8.5, 'F2') === 1) {
-    wrappedTextRight(page, response, ITEM_RESPONSE_X + ITEM_RESPONSE_W, y + 13, ITEM_RESPONSE_W, 8.5, 9, 'F2', Infinity, PDF_COLORS.text);
+  labelLines.forEach((lineText, index) => text(page, lineText, ITEM_LABEL_X, y + 13 + index * ITEM_LINE_H, 7.5, 'F2', PDF_COLORS.plum));
+  if (responseLines.length === 1) {
+    textRight(page, responseLines[0], ITEM_RESPONSE_X + ITEM_RESPONSE_W, y + 13, 8.5, 'F2', PDF_COLORS.text);
   } else {
-    wrappedText(page, response, ITEM_RESPONSE_X, y + 13, ITEM_RESPONSE_W, 8.5, 9, 'F2', Infinity, PDF_COLORS.text);
+    responseLines.forEach((lineText, index) => text(page, lineText, ITEM_RESPONSE_X, y + 13 + index * ITEM_LINE_H, 8.5, 'F2', PDF_COLORS.text));
   }
 }
 
 /* Prefer configured acknowledgment wording over the raw selected value. */
-function itemPdfMessage(item, row) {
-  const wording = selectedWording(item, row);
+function itemPdfMessage(item, row, definition) {
+  const wording = selectedWording(item, row, definition);
   if (wording.length) return wording.map(([, body]) => body).join(' ');
   return itemDisplayValue(item, row);
 }
 
-/* Add summary notes block to the PDF */
-function addSummaryBlock(page, job, y) {
-  const notesWidth = PAGE_W - MARGIN * 2 - 30;
-  const h = Math.min(110, Math.max(44, wrappedLineCount(job.summaryNotes || ' ', notesWidth, 8.5, 'F1') * 9.5 + 24));
-  rectFill(page, MARGIN, y, PAGE_W - MARGIN * 2, h, PDF_COLORS.tealSoft);
-  rectStroke(page, MARGIN, y, PAGE_W - MARGIN * 2, h, PDF_COLORS.teal);
-  text(page, 'Notes', MARGIN + 8, y + 12, 7.5, 'F2', PDF_COLORS.plum);
-  wrappedText(page, job.summaryNotes || ' ', MARGIN + 24, y + 27, PAGE_W - MARGIN * 2 - 30, 8.5, 9.5, 'F1');
-  return y + h + 6;
+const SUMMARY_LINE_H = 9.5;
+const SUMMARY_PADDING_H = 24;
+
+/* Add the summary notes block. The box grows with the notes, and notes too long for the
+   page continue in another box on the next page, so no text is cut off or overlapped. */
+function addSummaryBlock(doc, page, job, y) {
+  const boxW = PAGE_W - MARGIN * 2;
+  const notesWidth = boxW - 30;
+  const lines = wrapPdfText(job.summaryNotes || ' ', notesWidth, 8.5, 'F1');
+  while (lines.length) {
+    const capacity = Math.floor((PDF_CONTENT_BOTTOM - y - SUMMARY_PADDING_H) / SUMMARY_LINE_H);
+    if (capacity < 3) {
+      doc.pages.push(page);
+      page = newPdfPage(doc.logo);
+      y = sectionBar(page, 'SUMMARY NOTES', PDF_CONTINUATION_TOP);
+      continue;
+    }
+    const chunk = lines.splice(0, capacity);
+    const h = Math.max(44, chunk.length * SUMMARY_LINE_H + SUMMARY_PADDING_H);
+    rectFill(page, MARGIN, y, boxW, h, PDF_COLORS.tealSoft);
+    rectStroke(page, MARGIN, y, boxW, h, PDF_COLORS.teal);
+    text(page, 'Notes', MARGIN + 8, y + 12, 7.5, 'F2', PDF_COLORS.plum);
+    chunk.forEach((lineText, index) => text(page, lineText, MARGIN + 24, y + 27 + index * SUMMARY_LINE_H, 8.5, 'F1'));
+    y += h + 6;
+  }
+  return { page, y };
 }
 
 /* Place the invisible One Click signature/date tokens on visible signing lines. */
@@ -405,10 +496,15 @@ async function addPhotoPages(doc, job, photos) {
       const photo = photos[i + j];
       const image = await photoToJpegImage(photo, 1700, 0.74);
       const slot = slots[j];
-      text(page, photoLabel(photo, i + j + 1), slot.x, slot.labelY, 9, 'F2', PDF_COLORS.plum);
-      const fit = fitRect(image.width, image.height, slot.w, slot.h);
+      // Long captions wrap within the page width. Each extra line takes room from the image.
+      const labelLines = photoLabelLines(photoLabel(photo, i + j + 1), slot.w);
+      labelLines.forEach((lineText, index) => text(page, lineText, slot.x, slot.labelY + index * PHOTO_LABEL_LINE_H, 9, 'F2', PDF_COLORS.plum));
+      const extraLabelH = (labelLines.length - 1) * PHOTO_LABEL_LINE_H;
+      const imageAreaY = slot.imageY + extraLabelH;
+      const imageAreaH = slot.h - extraLabelH;
+      const fit = fitRect(image.width, image.height, slot.w, imageAreaH);
       const imageX = slot.x + (slot.w - fit.w) / 2;
-      const imageY = slot.imageY + (slot.h - fit.h) / 2;
+      const imageY = imageAreaY + (imageAreaH - fit.h) / 2;
       imageOnPage(page, image, imageX, imageY, fit.w, fit.h);
     }
 
@@ -430,6 +526,21 @@ function photoLabel(photo, number) {
   const caption = String(photo.caption || '').trim();
   const base = `Photo ${number}`;
   return caption ? `${base}: ${caption}` : base;
+}
+
+const PHOTO_LABEL_LINE_H = 11;
+const PHOTO_LABEL_MAX_LINES = 5;
+
+/* Wrap a photo label to the slot width. Captions longer than PHOTO_LABEL_MAX_LINES lines
+   are shortened with "..." so the photo keeps most of its space. */
+function photoLabelLines(label, width) {
+  const lines = wrapPdfText(label, width, 9, 'F2');
+  if (lines.length <= PHOTO_LABEL_MAX_LINES) return lines;
+  const kept = lines.slice(0, PHOTO_LABEL_MAX_LINES);
+  let last = kept[kept.length - 1];
+  while (last && helveticaTextWidth(`${last}...`, 9, 'F2') > width) last = last.slice(0, -1);
+  kept[kept.length - 1] = `${last.trimEnd()}...`;
+  return kept;
 }
 
 /* Place an image object on a PDF page */
@@ -499,11 +610,26 @@ function fittedCenteredText(page, value, x, width, yTop, size = 10, font = 'F1',
   text(page, value, x + (width - textW) / 2, yTop, fittedSize, font, color);
 }
 
-/* Wrap PDF text by measured width, splitting an oversized word when necessary. */
+/* Wrap PDF text by measured width. Line breaks the user typed are kept, and a run of
+   blank lines becomes one blank line. */
 function wrapPdfText(value, width, size, font = 'F1') {
-  const input = pdfCleanText(value || '').replace(/\s+/g, ' ').trim();
-  if (!input) return [''];
+  const paragraphs = pdfCleanText(value || '')
+    .split(/\r\n|\r|\n/)
+    .map(paragraph => paragraph.replace(/\s+/g, ' ').trim());
+  while (paragraphs.length && !paragraphs[0]) paragraphs.shift();
+  while (paragraphs.length && !paragraphs[paragraphs.length - 1]) paragraphs.pop();
+  if (!paragraphs.length) return [''];
 
+  const lines = [];
+  paragraphs.forEach((paragraph, index) => {
+    if (paragraph) lines.push(...wrapPdfParagraph(paragraph, width, size, font));
+    else if (paragraphs[index - 1]) lines.push('');
+  });
+  return lines;
+}
+
+/* Wrap one paragraph by measured width, splitting an oversized word when necessary. */
+function wrapPdfParagraph(input, width, size, font) {
   const lines = [];
   let lineText = '';
   const pushWord = word => {

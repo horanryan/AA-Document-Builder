@@ -483,6 +483,14 @@ button.full { width: 100%; margin-bottom: .75rem; }
 }
 .material-row:last-child { border-bottom: 0; }
 .remove-material-item { min-height: 42px; }
+/* The one-line row needs about 820px. The card is narrower than that on an iPad Pro in
+   portrait with Saved Drafts open, so size the row from the card, not the screen. */
+.material-list-card { container-type: inline-size; }
+@container (max-width: 840px) {
+  .material-row { grid-template-columns: 1fr 1fr; }
+  .material-category-field,
+  .material-product-field { grid-column: 1 / -1; }
+}
 
 .item-card {
   display: grid;
@@ -595,6 +603,35 @@ button.full { width: 100%; margin-bottom: .75rem; }
   margin-top: .2rem;
 }
 
+.draft-button .draft-address {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.draft-button .draft-address:empty { display: none; }
+
+/* The sidebar is only 250-300px wide on iPads. Side by side, the Delete button squeezed
+   titles to one word per line and grew as tall as the card, so in a narrow sidebar the
+   draft takes the full width and a compact Delete button sits under it. */
+.draft-list { container-type: inline-size; }
+@container (max-width: 380px) {
+  .draft-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: .3rem;
+    padding-bottom: .55rem;
+    border-bottom: 1px solid var(--border);
+  }
+  .draft-row:last-child { padding-bottom: 0; border-bottom: 0; }
+  .draft-delete-button {
+    justify-self: end;
+    min-height: 36px;
+    padding: .3rem .9rem;
+    font-size: .8rem;
+  }
+}
+
 .status-box {
   border-radius: 8px;
   background: var(--plum-soft);
@@ -606,6 +643,18 @@ button.full { width: 100%; margin-bottom: .75rem; }
 }
 
 .status-box:empty { display: none; }
+.status-box.error { background: #fde9eb; border-color: #EE2737; color: #4A3041; }
+
+.command-bar-status {
+  margin-top: .5rem;
+  padding: .5rem .75rem;
+  border-radius: 8px;
+  background: #EE2737;
+  color: #fff;
+  font-size: .9rem;
+  font-weight: 600;
+}
+.command-bar-status:empty { display: none; }
 
 .file-button {
   position: relative;
